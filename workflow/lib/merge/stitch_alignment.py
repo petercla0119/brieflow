@@ -130,6 +130,7 @@ def align_well_positions(
         min_triangles=min_triangles,
         threshold_triangle=threshold_triangle,
         threshold_point=threshold_point,
+        max_cells_for_hash=max_cells_for_hash,
     )
 
     # Step 4: Validate and finalize
@@ -443,6 +444,13 @@ def evaluate_well_match(
 
         return rotation, translation, score
 
+    except MemoryError:
+        # A resource failure is not a bad match. Returning -1 here makes the
+        # caller read it as "score too low" and retry with a LARGER region,
+        # so every OOM provokes a bigger allocation (310 GiB -> 1.53 TiB -> ...).
+        # Re-raise so it surfaces as the resource problem it is.
+        raise
+
     except Exception as e:
         print(f" RANSAC with seed 42 failed: {e}")
         return None, None, -1
@@ -456,6 +464,7 @@ def _adaptive_regional_alignment(
     min_triangles: int,
     threshold_triangle: float,
     threshold_point: float,
+    max_cells_for_hash: int = 75000,
 ) -> Optional[pd.DataFrame]:
     """Perform adaptive regional triangle hash alignment.
 
@@ -494,6 +503,22 @@ def _adaptive_regional_alignment(
             )
             region_size *= 1.5
             continue
+
+        # Enforce the cap the caller passes. Triangle count grows ~2x cells and
+        # downstream cost is quadratic in triangles, so an uncapped region is
+        # what makes evaluate_well_match unpayable on a real well.
+        # random_state is fixed: an unseeded sample here would make alignment
+        # irreproducible run to run.
+        if len(pheno_region) > max_cells_for_hash:
+            print(
+                f"Capping phenotype region {len(pheno_region):,} -> {max_cells_for_hash:,} cells"
+            )
+            pheno_region = pheno_region.sample(n=max_cells_for_hash, random_state=42)
+        if len(sbs_region) > max_cells_for_hash:
+            print(
+                f"Capping SBS region {len(sbs_region):,} -> {max_cells_for_hash:,} cells"
+            )
+            sbs_region = sbs_region.sample(n=max_cells_for_hash, random_state=42)
 
         # Generate triangle hashes for the region
         pheno_triangles = well_level_triangle_hash(pheno_region)
