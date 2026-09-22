@@ -1,6 +1,7 @@
 """Utility functions for handling and filtering sample file paths in the BrieFlow pipeline."""
 
-from pathlib import Path
+import os
+from pathlib import Path, PurePosixPath
 from typing import Optional
 
 from pyarrow.parquet import ParquetFile
@@ -330,8 +331,35 @@ def validate_dtypes(df):
     return df
 
 
+def _hcs_tile_id(file_path):
+    """Get the tile id from an OME-Zarr HCS path, or None if it is not one.
+
+    The two shapes the merge rules emit, both from ``get_hcs_nested_path``:
+
+        <store>.zarr/<row>/<col>/<tile>/zarr.json      image-tile sentinel
+        <store>.zarr/<row>/<col>/<tile>/labels/<name>  label mask
+
+    The tile sits at a fixed depth *below the store root*, not at a fixed
+    offset from the end -- ``parts[-2]`` is ``labels`` for one shape and the
+    column for the other. Anchoring on the store is what keeps a mask from
+    being keyed on the column and stitched into the wrong tile's slot.
+    """
+    # Lexical normalization only: these paths need not exist yet.
+    parts = PurePosixPath(os.path.normpath(str(file_path))).parts
+    store = next((i for i, s in enumerate(parts) if s.endswith(".zarr")), None)
+    if store is None:
+        return None
+    tile = store + 3  # row, col, tile
+    if tile >= len(parts) or not parts[tile].isdigit():
+        return None
+    return int(parts[tile])
+
+
 def files_to_tile_mapping(file_paths):
     """Convert list of file paths to tile_id -> file_path mapping.
+
+    Handles both flat TIFF names (``P-4_W-A1_T-0__aligned.tiff``) and
+    HCS-nested OME-Zarr paths.
 
     Args:
         file_paths (list): List of file paths with tile information in filename
@@ -341,9 +369,12 @@ def files_to_tile_mapping(file_paths):
     """
     tile_mapping = {}
     for file_path in file_paths:
-        metadata, _, _ = parse_filename(file_path)
-        if "tile" in metadata:
-            tile_mapping[metadata["tile"]] = str(file_path)
+        tile_id = _hcs_tile_id(file_path)
+        if tile_id is None:
+            metadata, _, _ = parse_filename(file_path)
+            tile_id = metadata.get("tile")
+        if tile_id is not None:
+            tile_mapping[tile_id] = str(file_path)
     return tile_mapping
 
 

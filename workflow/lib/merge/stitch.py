@@ -18,6 +18,8 @@ from pathlib import Path
 from skimage import io, measure
 from scipy.spatial.distance import pdist, squareform
 
+from lib.shared.image_io import read_image
+
 from dexp.processing.registration.model.translation_registration_model import (
     TranslationRegistrationModel,
 )
@@ -174,7 +176,7 @@ def assemble_stitched_masks(
 
     # Auto-detect tile size from first mask
     first_tile_id = next(iter(mask_files.keys()))
-    first_mask = io.imread(mask_files[first_tile_id])
+    first_mask = read_image(mask_files[first_tile_id])
     if len(first_mask.shape) > 2:
         first_mask = first_mask[0] if first_mask.shape[0] == 1 else first_mask
     first_mask = augment_tile(first_mask, flipud, fliplr, rot90)
@@ -203,7 +205,7 @@ def assemble_stitched_masks(
             continue
 
         # Load and transform mask
-        tile_mask = io.imread(mask_path)
+        tile_mask = read_image(mask_path)
         if flipud:
             tile_mask = np.flipud(tile_mask)
         if fliplr:
@@ -939,7 +941,7 @@ def load_aligned_tiff(file_path: str, channel: int = 0) -> Optional[np.ndarray]:
         Loaded image array, or None if loading fails
     """
     try:
-        image = io.imread(file_path)
+        image = read_image(file_path)
 
         if len(image.shape) == 2:
             return image
