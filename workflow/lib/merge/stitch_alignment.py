@@ -26,7 +26,7 @@ from scipy.spatial import Delaunay
 from scipy.spatial.distance import cdist
 from sklearn.linear_model import RANSACRegressor
 
-from lib.merge.hash import nine_edge_hash, get_vc, nearest_neighbors
+from lib.merge.hash import get_vc, nearest_neighbors
 
 
 def align_well_positions(
@@ -315,6 +315,53 @@ def calculate_coordinate_overlap(
     return overlap_area / ref_area
 
 
+def _nine_edge_hash_all(dt, coords: np.ndarray):
+    """Nine-edge hash for every interior triangle of a Delaunay triangulation.
+
+    Same values and same triangle order as looping ``nine_edge_hash(dt, i)``,
+    without the per-triangle Python call: that loop cost 172 s of the 180 s
+    ``well_level_triangle_hash`` spends on a 1.37 M cell well (2.7 M triangles),
+    and it runs twice per well.
+
+    Args:
+        dt: Delaunay triangulation of `coords`
+        coords: The (n, 2) point array the triangulation was built from
+
+    Returns:
+        Tuple of (n_triangles, 18) edge vectors and (n_triangles, 2) centroids
+    """
+    interior = np.flatnonzero(~(dt.neighbors == -1).any(axis=1))
+    if interior.size == 0:
+        return np.empty((0, 18)), np.empty((0, 2))
+
+    tri = dt.simplices[interior]
+    neighbors = dt.neighbors[interior]
+
+    # Rotate each triangle so that its longest edge is 'ab', matching the
+    # argmax over |ab|, |bc|, |ca| in nine_edge_hash.
+    edges = np.diff(coords[np.concatenate([tri, tri[:, :1]], axis=1)], axis=1)
+    start = np.argmax((edges**2).sum(axis=2) ** 0.5, axis=1)
+    order = (np.arange(3)[None, :] + start[:, None]) % 3
+    abc = np.take_along_axis(tri, order, axis=1)
+
+    # The one vertex of each neighbouring triangle that this triangle misses
+    neighbor_tri = dt.simplices[np.take_along_axis(neighbors, order, axis=1)]
+    outside = ~(neighbor_tri[..., None] == abc[:, None, None, :]).any(axis=3)
+    keep = outside.any(axis=2).all(axis=1)
+    first = np.argmax(outside, axis=2)[..., None]
+    outer = np.take_along_axis(neighbor_tri, first, axis=2)[..., 0]
+
+    a, b, c = abc[:, 0], abc[:, 1], abc[:, 2]
+    bc, ac, ab = outer[:, 0], outer[:, 1], outer[:, 2]
+    starts = np.stack([a, b, c, a, b, b, c, c, a], axis=1)
+    ends = np.stack([b, c, a, ab, ab, bc, bc, ac, ac], axis=1)
+
+    vectors = (coords[ends] - coords[starts]).reshape(-1, 18)
+    centers = coords[tri].mean(axis=1)
+
+    return vectors[keep], centers[keep]
+
+
 def well_level_triangle_hash(positions_df: pd.DataFrame) -> pd.DataFrame:
     """Generate triangle hash for well-level data using Delaunay triangulation.
 
@@ -341,29 +388,10 @@ def well_level_triangle_hash(positions_df: pd.DataFrame) -> pd.DataFrame:
 
     try:
         dt = Delaunay(coords)
-        vectors, centers = [], []
+        vectors_array, centers_array = _nine_edge_hash_all(dt, coords)
 
-        for i in range(dt.simplices.shape[0]):
-            # Skip triangles with an edge on the outer boundary
-            if (dt.neighbors[i] == -1).any():
-                continue
-
-            # Generate nine-edge hash feature vector
-            result = nine_edge_hash(dt, i)
-            if result is None:
-                continue
-
-            _, v = result
-            c = coords[dt.simplices[i], :].mean(axis=0)
-            vectors.append(v)
-            centers.append(c)
-
-        if not vectors:
+        if len(vectors_array) == 0:
             return pd.DataFrame()
-
-        # Convert to standardized format
-        vectors_array = np.array(vectors).reshape(-1, 18)
-        centers_array = np.array(centers)
 
         # Create DataFrame with consistent column naming
         df_vectors = pd.DataFrame(vectors_array).rename(columns=lambda x: f"V_{x}")
