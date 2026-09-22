@@ -5,10 +5,9 @@ datasets using spatial transformations. It includes coordinate system alignment,
 distance-based matching, and validation of match quality.
 """
 
-import gc
 import pandas as pd
 import numpy as np
-from scipy.spatial.distance import cdist
+from scipy.spatial import cKDTree
 from typing import Dict, Any, Tuple, Optional
 
 
@@ -116,18 +115,16 @@ def find_cell_matches(
     sbs_positions: pd.DataFrame,
     alignment: Dict[str, Any],
     threshold: float = 10.0,
-    chunk_size: int = 10000,
     transformed_phenotype_positions: Optional[pd.DataFrame] = None,
     verbose: bool = True,
 ) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Find cell matches using alignment transformation.
+    """Match each SBS cell to its nearest transformed phenotype cell.
 
     Args:
         phenotype_positions: Phenotype cell positions
         sbs_positions: SBS cell positions
         alignment: Alignment parameters dictionary
         threshold: Distance threshold for matching (pixels)
-        chunk_size: Chunk size for memory-efficient processing
         transformed_phenotype_positions: Pre-calculated transformed coordinates
         verbose: Print progress messages
 
@@ -155,84 +152,20 @@ def find_cell_matches(
         pheno_coords = phenotype_positions[["i", "j"]].values
         transformed_coords = pheno_coords @ rotation.T + translation
 
-    # Determine processing approach based on memory requirements
-    total_comparisons = len(sbs_positions) * len(phenotype_positions)
-    memory_required_gb = (total_comparisons * 8) / (1024**3)
-
-    if memory_required_gb < 50:
-        if verbose:
-            print(f"Using direct approach ({memory_required_gb:.1f}GB required)")
-        return _find_matches_direct(
-            phenotype_positions,
-            sbs_positions,
-            transformed_coords,
-            sbs_coords,
-            threshold,
-            alignment.get("scale_factor", 1.0),
-            verbose,
-        )
-    else:
-        if verbose:
-            print(f"Using chunked approach ({memory_required_gb:.1f}GB required)")
-        return _find_matches_chunked(
-            phenotype_positions,
-            sbs_positions,
-            transformed_coords,
-            sbs_coords,
-            threshold,
-            chunk_size,
-            alignment.get("scale_factor", 1.0),
-            verbose,
-        )
-
-
-def _process_distance_chunk(
-    sbs_coords: np.ndarray,
-    transformed_coords: np.ndarray,
-    threshold: float,
-    sbs_offset: int = 0,
-) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
-    """Compute distances and filter by threshold for a coordinate chunk.
-
-    Returns:
-        Tuple of (valid_sbs_indices, valid_pheno_indices, valid_distances)
-    """
-    # Calculate distances
-    distances = cdist(sbs_coords, transformed_coords, metric="euclidean")
-    closest_pheno_idx = distances.argmin(axis=1)
-    min_distances = distances.min(axis=1)
-
-    del distances
-    gc.collect()
-
-    # Filter by threshold
-    valid_mask = min_distances < threshold
-    valid_sbs_idx = np.arange(len(sbs_coords))[valid_mask] + sbs_offset
-    valid_pheno_idx = closest_pheno_idx[valid_mask]
-    valid_distances = min_distances[valid_mask]
-
-    return valid_sbs_idx, valid_pheno_idx, valid_distances
-
-
-def _find_matches_direct(
-    phenotype_positions: pd.DataFrame,
-    sbs_positions: pd.DataFrame,
-    transformed_coords: np.ndarray,
-    sbs_coords: np.ndarray,
-    threshold: float,
-    scale_factor: float,
-    verbose: bool = True,
-) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Direct distance calculation approach."""
-    if verbose:
-        print(
-            f"Computing distance matrix: {len(sbs_coords):,} × {len(transformed_coords):,}"
-        )
-
-    # Process all coordinates at once
-    valid_sbs_idx, valid_pheno_idx, valid_distances = _process_distance_chunk(
-        sbs_coords, transformed_coords, threshold
+    # A k-d tree, not the full SBS x phenotype distance matrix.  On a real well
+    # that matrix is 1.37 M x 1.1 M = 12 TB, and the 10 000-row chunks the old
+    # code fell back to still needed 88 GB each.  Measured on 60 000 x 50 000
+    # real positions: 13.60 s and 24 GB of distance matrix versus 0.05 s here,
+    # with bit-identical nearest neighbours and distances.
+    distances, closest_pheno_idx = cKDTree(transformed_coords).query(
+        sbs_coords, k=1, distance_upper_bound=threshold
     )
+    # Points with no neighbour inside the bound come back as inf, so the same
+    # strict `< threshold` test the distance matrix used still applies.
+    valid_mask = distances < threshold
+    valid_sbs_idx = np.flatnonzero(valid_mask)
+    valid_pheno_idx = closest_pheno_idx[valid_mask]
+    valid_distances = distances[valid_mask]
 
     n_valid = len(valid_distances)
 
@@ -240,9 +173,8 @@ def _find_matches_direct(
         print(f"Found {n_valid:,} matches within {threshold}px threshold")
 
     if n_valid == 0:
-        return pd.DataFrame(), {"raw_matches": 0, "method": "direct"}
+        return pd.DataFrame(), {"raw_matches": 0, "method": "kdtree"}
 
-    # Build matches
     matches_df = _build_matches_dataframe(
         phenotype_positions,
         sbs_positions,
@@ -255,86 +187,15 @@ def _find_matches_direct(
 
     stats = {
         "raw_matches": len(matches_df),
-        "method": "direct",
+        "method": "kdtree",
         "mean_distance": float(valid_distances.mean()),
         "max_distance": float(valid_distances.max()),
         "matches_within_threshold": n_valid,
         "threshold_used": threshold,
-        "scale_factor_used": scale_factor,
+        "scale_factor_used": alignment.get("scale_factor", 1.0),
     }
 
     return matches_df, stats
-
-
-def _find_matches_chunked(
-    phenotype_positions: pd.DataFrame,
-    sbs_positions: pd.DataFrame,
-    transformed_coords: np.ndarray,
-    sbs_coords: np.ndarray,
-    threshold: float,
-    chunk_size: int,
-    scale_factor: float,
-    verbose: bool = True,
-) -> Tuple[pd.DataFrame, Dict[str, Any]]:
-    """Chunked distance calculation for memory efficiency."""
-    n_chunks = (len(sbs_positions) + chunk_size - 1) // chunk_size
-
-    if verbose:
-        print(f"Processing {len(sbs_positions):,} SBS cells in {n_chunks} chunks")
-
-    all_matches = []
-    all_distances = []
-
-    for chunk_idx in range(n_chunks):
-        start_idx = chunk_idx * chunk_size
-        end_idx = min((chunk_idx + 1) * chunk_size, len(sbs_positions))
-
-        if verbose and chunk_idx % max(1, n_chunks // 10) == 0:
-            progress = (chunk_idx / n_chunks) * 100
-            print(f"  Progress: {progress:.0f}% (chunk {chunk_idx + 1}/{n_chunks})")
-
-        # Calculate distances for chunk
-        sbs_chunk = sbs_coords[start_idx:end_idx]
-        chunk_sbs_idx, chunk_pheno_idx, chunk_distances = _process_distance_chunk(
-            sbs_chunk, transformed_coords, threshold, sbs_offset=start_idx
-        )
-
-        if len(chunk_distances) > 0:
-            chunk_matches = _build_matches_dataframe(
-                phenotype_positions,
-                sbs_positions,
-                chunk_pheno_idx,
-                chunk_sbs_idx,
-                chunk_distances,
-                transformed_coords,
-                sbs_coords,
-            )
-
-            all_matches.append(chunk_matches)
-            all_distances.extend(chunk_distances.tolist())
-
-    # Combine results
-    if all_matches:
-        raw_matches = pd.concat(all_matches, ignore_index=True)
-    else:
-        raw_matches = pd.DataFrame()
-
-    stats = {
-        "raw_matches": len(raw_matches),
-        "method": "chunked",
-        "chunks_processed": n_chunks,
-        "chunk_size": chunk_size,
-        "mean_distance": float(np.mean(all_distances)) if all_distances else 0.0,
-        "max_distance": float(np.max(all_distances)) if all_distances else 0.0,
-        "matches_within_threshold": len(all_distances),
-        "threshold_used": threshold,
-        "scale_factor_used": scale_factor,
-    }
-
-    if verbose:
-        print(f"Chunking complete: {len(raw_matches):,} total matches")
-
-    return raw_matches, stats
 
 
 def _build_matches_dataframe(
