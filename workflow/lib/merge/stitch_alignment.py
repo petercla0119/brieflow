@@ -23,6 +23,7 @@ from typing import Optional, Tuple, Dict, Any
 import numpy as np
 import pandas as pd
 from scipy.spatial import Delaunay
+from scipy.spatial import cKDTree
 from scipy.spatial.distance import cdist
 from sklearn.linear_model import RANSACRegressor
 
@@ -434,11 +435,16 @@ def evaluate_well_match(
         translation = model.estimator_.intercept_
         determinant = np.linalg.det(rotation)
 
-        # Calculate alignment quality score
-        distances = cdist(model.predict(c_0), c_1, metric="sqeuclidean")
+        # Calculate alignment quality score.
+        # Only the per-point nearest-neighbour distance is ever used, so a k-d
+        # tree gives the same numbers without materialising the full pairwise
+        # matrix: cdist here was 180,640 x 230,406 float64 = 310 GiB on plate 4
+        # well A1, and grew on every retry. query() returns euclidean, which is
+        # exactly the sqrt(sqeuclidean.min(axis=0)) this replaces.
         threshold_region = 50
-        filt_score = np.sqrt(distances.min(axis=0)) < threshold_region
-        score = (np.sqrt(distances.min(axis=0))[filt_score] < threshold_point).mean()
+        nn_distances, _ = cKDTree(model.predict(c_0)).query(c_1)
+        filt_score = nn_distances < threshold_region
+        score = (nn_distances[filt_score] < threshold_point).mean()
 
         print(f" Single seed (42) result: det={determinant:.6f}, score={score:.3f}")
 
