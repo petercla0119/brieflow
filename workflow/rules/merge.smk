@@ -5,6 +5,9 @@ merge_approach = config.get("merge", {}).get("approach", "fast")
 
 _merge_well_expand = ["row", "col"] if IMG_FMT == "zarr" else []
 _merge_well_expand_all = ["row", "col"] if IMG_FMT == "zarr" else ["well"]
+# Tile fan-out for the stitch rules. On zarr the tile lives under <row>/<col>/<tile>,
+# so row and col must expand too or Snakemake cannot resolve them from a {well} output.
+_merge_tile_expand = ["row", "col", "tile"] if IMG_FMT == "zarr" else ["tile"]
 
 if merge_approach == "fast":
     rule fast_alignment:
@@ -85,7 +88,12 @@ if merge_approach == "fast":
 if merge_approach == "stitch":
     rule estimate_stitch_phenotype:
         input:
-            phenotype_metadata=ancient(PREPROCESS_OUTPUTS["combine_metadata_phenotype"]),
+            phenotype_metadata=ancient(lambda wildcards: output_to_input(
+                PREPROCESS_OUTPUTS["combine_metadata_phenotype"],
+                wildcards={"plate": wildcards.plate, "well": wildcards.well},
+                expansion_values=_merge_well_expand,
+                metadata_combos=merge_wildcard_combos,
+            )),
         output:
             phenotype_stitch_config=MERGE_OUTPUTS_MAPPED["estimate_stitch_phenotype"][0],
         params:
@@ -102,8 +110,18 @@ if merge_approach == "stitch":
 
     rule estimate_stitch_sbs:
         input:
-            sbs_metadata=ancient(PREPROCESS_OUTPUTS["combine_metadata_sbs"]),
-            phenotype_metadata=ancient(PREPROCESS_OUTPUTS["combine_metadata_phenotype"]),
+            sbs_metadata=ancient(lambda wildcards: output_to_input(
+                PREPROCESS_OUTPUTS["combine_metadata_sbs"],
+                wildcards={"plate": wildcards.plate, "well": wildcards.well},
+                expansion_values=_merge_well_expand,
+                metadata_combos=merge_wildcard_combos,
+            )),
+            phenotype_metadata=ancient(lambda wildcards: output_to_input(
+                PREPROCESS_OUTPUTS["combine_metadata_phenotype"],
+                wildcards={"plate": wildcards.plate, "well": wildcards.well},
+                expansion_values=_merge_well_expand,
+                metadata_combos=merge_wildcard_combos,
+            )),
         output:
             sbs_stitch_config=MERGE_OUTPUTS_MAPPED["estimate_stitch_sbs"][0],
         params:
@@ -125,19 +143,24 @@ if merge_approach == "stitch":
 
     rule stitch_phenotype:
         input:
-            phenotype_metadata=ancient(PREPROCESS_OUTPUTS["combine_metadata_phenotype"]),
+            phenotype_metadata=ancient(lambda wildcards: output_to_input(
+                PREPROCESS_OUTPUTS["combine_metadata_phenotype"],
+                wildcards={"plate": wildcards.plate, "well": wildcards.well},
+                expansion_values=_merge_well_expand,
+                metadata_combos=merge_wildcard_combos,
+            )),
             phenotype_stitch_config=MERGE_OUTPUTS["estimate_stitch_phenotype"][0],
             phenotype_tiles=lambda wildcards: output_to_input(
                 PHENOTYPE_OUTPUTS["align_phenotype"],
                 wildcards=wildcards,
-                expansion_values=["tile"],
+                expansion_values=_merge_tile_expand,
                 metadata_combos=phenotype_wildcard_combos,
                 ancient_output=True,
             ),
             phenotype_masks=lambda wildcards: output_to_input(
                 PHENOTYPE_OUTPUTS["segment_phenotype"][0],
                 wildcards=wildcards,
-                expansion_values=["tile"],
+                expansion_values=_merge_tile_expand,
                 metadata_combos=phenotype_wildcard_combos,
                 ancient_output=True,
             ),
@@ -161,19 +184,24 @@ if merge_approach == "stitch":
 
     rule stitch_sbs:
         input:
-            sbs_metadata=ancient(PREPROCESS_OUTPUTS["combine_metadata_sbs"]),
+            sbs_metadata=ancient(lambda wildcards: output_to_input(
+                PREPROCESS_OUTPUTS["combine_metadata_sbs"],
+                wildcards={"plate": wildcards.plate, "well": wildcards.well},
+                expansion_values=_merge_well_expand,
+                metadata_combos=merge_wildcard_combos,
+            )),
             sbs_stitch_config=MERGE_OUTPUTS["estimate_stitch_sbs"][0],
             sbs_tiles=lambda wildcards: output_to_input(
                 SBS_OUTPUTS["align_sbs"],
                 wildcards=wildcards,
-                expansion_values=["tile"],
+                expansion_values=_merge_tile_expand,
                 metadata_combos=sbs_wildcard_combos,
                 ancient_output=True,
             ),
             sbs_masks=lambda wildcards: output_to_input(
                 SBS_OUTPUTS["segment_sbs"][0],
                 wildcards=wildcards,
-                expansion_values=["tile"],
+                expansion_values=_merge_tile_expand,
                 metadata_combos=sbs_wildcard_combos,
                 ancient_output=True,
             ),

@@ -27,13 +27,15 @@ print(f"Stitching {data_type} - plate {plate}, well {well}")
 
 # Load metadata
 print("Loading metadata...")
-metadata = validate_dtypes(
-    read_parquet(
-        snakemake.input.phenotype_metadata
-        if data_type == "phenotype"
-        else snakemake.input.sbs_metadata
-    )
+# output_to_input returns a list; for a single well it holds one path.
+_metadata_input = (
+    snakemake.input.phenotype_metadata
+    if data_type == "phenotype"
+    else snakemake.input.sbs_metadata
 )
+if not isinstance(_metadata_input, str):
+    _metadata_input = _metadata_input[0]
+metadata = validate_dtypes(read_parquet(_metadata_input))
 
 # Build and apply metadata filters based on data type
 filters = {}
