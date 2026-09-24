@@ -174,9 +174,35 @@ def align_well_positions(
         phenotype_scaled, rotation, translation
     )
 
+    det = np.linalg.det(rotation)
     print(f"Applied transformation:")
-    print(f"  Determinant: {np.linalg.det(rotation):.6f}")
+    print(f"  Determinant: {det:.6f}")
     print(f"  Translation: [{translation[0]:.2f}, {translation[1]:.2f}]")
+
+    # Degenerate alignment guard — raises rather than silently writing garbage.
+    #
+    # A valid similarity transform has det > 0 and |det| ≈ scale_factor².
+    # A negative det means a reflection slipped into the fit (observed on
+    # plate 4 well A1 with default orientation config: det=-0.003, expected
+    # +0.063). An implausible magnitude means the RANSAC fit to a small patch
+    # extrapolated to the whole well.
+    #
+    # Raise for reflection (the caller must fix orientation config before the
+    # run makes sense). Warn for magnitude outside 5×/0.2× — could be a
+    # partially-wrong fit, caller decides whether to proceed.
+    if det < 0:
+        raise ValueError(
+            f"Alignment produced a reflection (determinant={det:.4f} < 0). "
+            f"Expected det ≈ +{scale_factor**2:.4f} (scale_factor={scale_factor:.4f}). "
+            f"Check merge.alignment_flip_x / alignment_flip_y / alignment_rotate_90 config."
+        )
+    det_ratio = abs(det) / scale_factor**2
+    if not (0.2 < det_ratio < 5.0):
+        print(
+            f"  WARNING: |det|/expected = {det_ratio:.2f} (det={det:.4f}, "
+            f"expected ≈ {scale_factor**2:.4f}). Alignment may be wrong — check "
+            f"orientation config or the match spatial coverage."
+        )
 
     # Prepare alignment parameters
     alignment_params = _prepare_alignment_params(
