@@ -33,7 +33,8 @@ def _well(rng, plate, well, n, n_feat):
         }
     )
     feats = pd.DataFrame(
-        rng.normal(size=(n, n_feat)).astype(np.float32) + np.arange(n_feat, dtype=np.float32),
+        rng.normal(size=(n, n_feat)).astype(np.float32)
+        + np.arange(n_feat, dtype=np.float32),
         columns=[f"cell_f{j}_mean" for j in range(n_feat)],
     )
     return pd.concat([df, feats], axis=1)
@@ -42,7 +43,9 @@ def _well(rng, plate, well, n, n_feat):
 @pytest.mark.unit
 def test_embed_files_parallel_matches_serial(tmp_path):
     rng = np.random.default_rng(0)
-    frames = [_well(rng, 1, w, n, 12) for w, n in (("A1", 150), ("A2", 90), ("B1", 120))]
+    frames = [
+        _well(rng, 1, w, n, 12) for w, n in (("A1", 150), ("A2", 90), ("B1", 120))
+    ]
     paths = []
     for i, f in enumerate(frames):
         p = tmp_path / f"well{i}.parquet"
@@ -52,7 +55,12 @@ def test_embed_files_parallel_matches_serial(tmp_path):
     pooled = pd.concat(frames, ignore_index=True)
     meta, feats = pooled[META].copy(), pooled.drop(columns=META)
     meta, feats = prepare_alignment_data(
-        meta, feats, ["plate", "well"], "gene_symbol_0", "nontargeting", "cell_barcode_0"
+        meta,
+        feats,
+        ["plate", "well"],
+        "gene_symbol_0",
+        "nontargeting",
+        "cell_barcode_0",
     )
     pca = PCA(n_components=5).fit(centerscale_by_batch(feats, meta, "batch_values"))
 
