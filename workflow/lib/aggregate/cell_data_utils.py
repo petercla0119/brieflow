@@ -167,7 +167,9 @@ def channel_combo_subset(features, channel_combo, all_channels):
 
     keep_channels = set(channel_combo)
     columns_to_keep = [
-        col for col in features.columns if channels_of(col, all_channels) <= keep_channels
+        col
+        for col in features.columns
+        if channels_of(col, all_channels) <= keep_channels
     ]
 
     return features[columns_to_keep]

@@ -146,7 +146,9 @@ def embed_files(paths, n_jobs=1, **kwargs):
         # would respawn workers forever. With no main file to import, the workers only
         # unpickle `_embed_file_kw` by importing this module.
         main_file = getattr(__main__, "__file__", None)
-        hide_main = getattr(__main__, "__spec__", None) is None and main_file is not None
+        hide_main = (
+            getattr(__main__, "__spec__", None) is None and main_file is not None
+        )
         if hide_main:
             __main__.__file__ = None
         try:

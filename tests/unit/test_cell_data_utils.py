@@ -77,12 +77,27 @@ def test_cross_channel_feature_needs_every_channel():
     # the combo, otherwise the other channel leaks into a single-channel partition
     df = _make_features()
     chans = ["DAPI", "DAPI_round2", "GFP"]
-    assert "nucleus_correlation_DAPI_GFP" not in channel_combo_subset(df, ["DAPI"], chans).columns
-    assert "nucleus_correlation_DAPI_GFP" not in channel_combo_subset(df, ["GFP"], chans).columns
-    assert "nucleus_correlation_DAPI_GFP" in channel_combo_subset(df, ["DAPI", "GFP"], chans).columns
+    assert (
+        "nucleus_correlation_DAPI_GFP"
+        not in channel_combo_subset(df, ["DAPI"], chans).columns
+    )
+    assert (
+        "nucleus_correlation_DAPI_GFP"
+        not in channel_combo_subset(df, ["GFP"], chans).columns
+    )
+    assert (
+        "nucleus_correlation_DAPI_GFP"
+        in channel_combo_subset(df, ["DAPI", "GFP"], chans).columns
+    )
     # DAPI_round2 inside a two-channel name is not DAPI
-    assert "cell_lstsq_slope_GFP_DAPI_round2" not in channel_combo_subset(df, ["DAPI", "GFP"], chans).columns
-    assert "cell_lstsq_slope_GFP_DAPI_round2" in channel_combo_subset(df, ["GFP", "DAPI_round2"], chans).columns
+    assert (
+        "cell_lstsq_slope_GFP_DAPI_round2"
+        not in channel_combo_subset(df, ["DAPI", "GFP"], chans).columns
+    )
+    assert (
+        "cell_lstsq_slope_GFP_DAPI_round2"
+        in channel_combo_subset(df, ["GFP", "DAPI_round2"], chans).columns
+    )
 
 
 @pytest.mark.unit
@@ -90,14 +105,21 @@ def test_channels_of():
     chans = ["DAPI", "DAPI_round2", "GFP"]
     assert channels_of("nucleus_DAPI_mean", chans) == {"DAPI"}
     assert channels_of("nucleus_DAPI_round2_mean", chans) == {"DAPI_round2"}
-    assert channels_of("cell_correlation_DAPI_DAPI_round2", chans) == {"DAPI", "DAPI_round2"}
+    assert channels_of("cell_correlation_DAPI_DAPI_round2", chans) == {
+        "DAPI",
+        "DAPI_round2",
+    }
     assert channels_of("cell_area", chans) == set()
 
 
 @pytest.mark.unit
 def test_parse_channel_combo_handles_underscored_channel_names():
     chans = ["MAP2", "STMN2_CE", "STMN2_FL", "TDP43", "DAPI", "DAPI_round2"]
-    assert parse_channel_combo("TDP43_STMN2_CE_STMN2_FL", chans) == ["TDP43", "STMN2_CE", "STMN2_FL"]
+    assert parse_channel_combo("TDP43_STMN2_CE_STMN2_FL", chans) == [
+        "TDP43",
+        "STMN2_CE",
+        "STMN2_FL",
+    ]
     assert parse_channel_combo("DAPI_DAPI_round2", chans) == ["DAPI", "DAPI_round2"]
     assert parse_channel_combo("DAPI_round2_DAPI", chans) == ["DAPI_round2", "DAPI"]
     assert parse_channel_combo("all", chans) == ["all"]
