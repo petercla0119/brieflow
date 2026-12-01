@@ -11,6 +11,7 @@ Functions:
 """
 
 import os
+import warnings
 import zlib
 
 import numpy as np
@@ -57,7 +58,12 @@ def calculate_perturbation_scores(
         ),
     )
     cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=0)
-    scores = cross_val_predict(clf, X, y, cv=cv, method="predict_proba")[:, 1]
+    with (
+        warnings.catch_warnings()
+    ):  # constant features in a fold; set here so joblib workers see it
+        warnings.simplefilter("ignore", category=UserWarning)
+        warnings.simplefilter("ignore", category=RuntimeWarning)
+        scores = cross_val_predict(clf, X, y, cv=cv, method="predict_proba")[:, 1]
     return scores, roc_auc_score(y, scores)
 
 
