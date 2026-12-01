@@ -258,3 +258,31 @@ def pool_dataset(paths: Sequence[Union[str, Path]], **kwargs):
         [pq.read_schema(p) for p in paths], promote_options="permissive"
     )
     return ds.dataset(paths, format="parquet", schema=schema, **kwargs)
+
+
+def read_feature_matrix(
+    paths: Sequence[Union[str, Path]], columns: Sequence[str]
+) -> np.ndarray:
+    """Stack numeric columns of several parquet files into one float32 matrix, file by file.
+
+    Rows follow ``paths`` order, then row order within each file, so the matrix lines up
+    with any per-file reader that keeps both orders (e.g. ``lib.aggregate.align.embed_files``).
+
+    Args:
+        paths: Parquet file paths.
+        columns: Numeric columns to read, in output column order.
+
+    Returns:
+        np.ndarray: (total rows) x len(columns) float32 matrix.
+    """
+    columns = list(columns)
+    n_rows = sum(pq.read_metadata(str(p)).num_rows for p in paths)
+    X = np.empty((n_rows, len(columns)), dtype=np.float32)
+    row = 0
+    for p in paths:
+        table = pq.read_table(str(p), columns=columns)
+        for j, col in enumerate(columns):
+            X[row : row + table.num_rows, j] = table.column(col).to_numpy()
+        row += table.num_rows
+        del table
+    return X
