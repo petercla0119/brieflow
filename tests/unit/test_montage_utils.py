@@ -15,7 +15,9 @@ from lib.aggregate.montage_utils import add_filenames  # noqa: E402
 
 
 def _cells(wells):
-    return pd.DataFrame({"plate": [4] * len(wells), "well": wells, "tile": [12] * len(wells)})
+    return pd.DataFrame(
+        {"plate": [4] * len(wells), "well": wells, "tile": [12] * len(wells)}
+    )
 
 
 def test_zarr_paths_split_alphanumeric_and_phenix_wells():

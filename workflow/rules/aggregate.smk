@@ -188,7 +188,7 @@ if IMG_FMT == "zarr":
             touch(MONTAGE_OUTPUTS["montage_crop_flag"]),
         params:
             img_fmt="zarr",
-            channels=config["phenotype"]["channel_names"],
+            channels=config.get("phenotype", {}).get("channel_names"),
             examples_zarr_root=lambda wildcards: str(
                 MONTAGE_OUTPUTS["examples_zarr"]
             ).format(cell_class=wildcards.cell_class),
@@ -222,7 +222,7 @@ else:
                 cell_class="{cell_class}",
                 gene="{gene}",
                 sgrna="{sgrna}",
-                channel=config["phenotype"]["channel_names"],
+                channel=config.get("phenotype", {}).get("channel_names"),
             )
             + [
                 str(MONTAGE_OUTPUTS["montage_overlay"]).format(
@@ -231,7 +231,7 @@ else:
             ],
         params:
             img_fmt="tiff",
-            channels=config["phenotype"]["channel_names"],
+            channels=config.get("phenotype", {}).get("channel_names"),
             montage_cell_size=config["aggregate"].get("montage_cell_size", 40),
             montage_shape=config["aggregate"].get("montage_shape", [3, 10]),
         script:
@@ -243,7 +243,7 @@ else:
                 checkpoints.prepare_montage_data,
                 MONTAGE_OUTPUTS["montage"],
                 MONTAGE_OUTPUTS["montage_overlay"],
-                config["phenotype"]["channel_names"],
+                config.get("phenotype", {}).get("channel_names"),
                 wildcards.cell_class,
             ),
         priority: 50
