@@ -229,3 +229,32 @@ def sample_parquet_rows(
             table = table.cast(_float32_schema(table.schema))
         frames.append(table.to_pandas())
     return pd.concat(frames, ignore_index=True)
+
+
+def pool_dataset(paths: Sequence[Union[str, Path]], **kwargs):
+    """Open per-well parquet files as one pyarrow dataset with a unified schema.
+
+    Wells that filter down to no cells write all-null columns and wells with missing
+    values promote integer columns to double, so the files disagree on types and
+    pyarrow's default schema union refuses to cast between them. Unifying
+    permissively resolves both (null -> the other type, int64 -> double).
+
+    The unified schema is the union of every file's columns, in first-file order;
+    a column absent from a file reads as null for that file's rows.
+
+    Args:
+        paths: Parquet file paths to pool.
+        **kwargs: Passed through to pyarrow.dataset.dataset.
+
+    Returns:
+        pyarrow.dataset.Dataset: Dataset over all paths with the unified schema.
+    """
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+    import pyarrow.parquet as pq
+
+    paths = [str(p) for p in paths]
+    schema = pa.unify_schemas(
+        [pq.read_schema(p) for p in paths], promote_options="permissive"
+    )
+    return ds.dataset(paths, format="parquet", schema=schema, **kwargs)
