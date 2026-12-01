@@ -14,7 +14,11 @@ from lib.aggregate.align import (
     embed_files,
     tvn_on_controls,
 )
-from lib.shared.parquet_io import columns_without_nulls, sample_parquet_rows
+from lib.shared.parquet_io import (
+    columns_without_nulls,
+    read_feature_matrix,
+    sample_parquet_rows,
+)
 
 warnings.filterwarnings(
     "ignore", category=UserWarning, module="sklearn.feature_selection"
@@ -87,8 +91,30 @@ metadata, embeddings = embed_files(
     pert_col=snakemake.params.perturbation_name_col,
     control_key=snakemake.params.control_key,
     pert_id_col=snakemake.params.perturbation_id_col,
-    skip_perturbation_score=snakemake.params.skip_perturbation_score,
 )
+
+## Step 2b: perturbation scores on the raw features, all wells at once
+# Not per well: a perturbation's cells are spread over many wells, so per-well scoring leaves
+# almost every one under the minimum cell count.
+if not snakemake.params.skip_perturbation_score:
+    from lib.aggregate.perturbation_score import score_perturbations
+
+    feature_cols = [c for c in keep_cols if c not in metadata_cols]
+    X = read_feature_matrix(non_empty_paths, feature_cols)
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+            f"feature matrix rows {X.shape[0]} != embedded cells {len(metadata)}"
+        )
+    scores, aucs = score_perturbations(
+        X,
+        metadata[snakemake.params.perturbation_name_col].to_numpy(),
+        metadata["batch_values"].to_numpy(),
+        snakemake.params.control_key,
+    )
+    metadata["perturbation_score"] = scores
+    metadata["perturbation_auc"] = aucs
+    del X
+    gc.collect()
 
 ## Step 3: TVN over all cells, then write
 

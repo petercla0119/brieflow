@@ -60,7 +60,6 @@ def embed_file(
     pert_col,
     control_key,
     pert_id_col,
-    skip_perturbation_score=True,
 ):
     """Center-scale one well file by batch and project it with a fitted PCA.
 
@@ -83,12 +82,10 @@ def embed_file(
     subset_df = table.cast(_float32_schema(table.schema)).to_pandas()
     del table
 
+    # Filled after all wells are embedded (scripts/aggregate/align.py): perturbation scoring
+    # needs every cell of a perturbation, and one well holds only a few.
     subset_df["perturbation_score"] = np.nan
     subset_df["perturbation_auc"] = np.nan
-    if not skip_perturbation_score:
-        from lib.aggregate.perturbation_score import perturbation_score
-
-        perturbation_score(subset_df, metadata_cols, pert_col, control_key)
 
     for col in subset_df.columns:
         if is_numeric_dtype(subset_df[col]):

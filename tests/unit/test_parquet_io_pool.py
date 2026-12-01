@@ -41,3 +41,23 @@ def test_pool_dataset_unifies_disagreeing_well_schemas(wells):
 def test_plain_dataset_read_fails_on_the_same_wells(wells):
     with pytest.raises((pa.ArrowInvalid, pa.ArrowNotImplementedError)):
         ds.dataset([str(p) for p in wells], format="parquet").to_table()
+
+
+def test_read_feature_matrix_stacks_files_in_order(tmp_path):
+    from workflow.lib.shared.parquet_io import read_feature_matrix
+
+    a = pa.table(
+        {
+            "f1": pa.array([1, 2], pa.int64()),
+            "f2": pa.array([0.5, 1.5]),
+            "m": ["x", "y"],
+        }
+    )
+    b = pa.table({"f1": pa.array([3.0]), "f2": pa.array([2.5]), "m": ["z"]})
+    pq.write_table(a, tmp_path / "a.parquet")
+    pq.write_table(b, tmp_path / "b.parquet")
+    X = read_feature_matrix(
+        [tmp_path / "a.parquet", tmp_path / "b.parquet"], ["f2", "f1"]
+    )
+    assert X.dtype.name == "float32"
+    assert X.tolist() == [[0.5, 1.0], [1.5, 2.0], [2.5, 3.0]]

@@ -1,236 +1,146 @@
-"""This module provides functions for calculating per-cell perturbation scores.
+"""Per-cell perturbation scores and a per-perturbation AUC.
+
+Each non-control perturbation is scored against an equal-sized random sample of control cells
+with out-of-fold logistic regression on the raw features. All wells are scored together: a
+genome-wide screen spreads each perturbation over many wells, so per-well scoring leaves almost
+every perturbation under the minimum cell count.
 
 Functions:
-- perturbation_score: Process all perturbations and assign scores to cells based on AUC threshold
-- calculate_perturbation_scores: Calculate per-cell perturbation scores using logistic regression
+- score_perturbations: score every non-control perturbation, all wells at once
+- calculate_perturbation_scores: out-of-fold scores and AUC for one perturbation vs controls
 """
 
 import os
+import zlib
 
-import pandas as pd
 import numpy as np
+import pandas as pd
 from joblib import Parallel, delayed
-from sklearn.linear_model import LogisticRegression
-from sklearn.model_selection import StratifiedKFold, cross_val_predict
 from sklearn.feature_selection import SelectKBest, f_classif
+from sklearn.linear_model import LogisticRegression
 from sklearn.metrics import roc_auc_score
-
-from lib.aggregate.align import prepare_alignment_data, centerscale_on_controls
-from lib.aggregate.cell_data_utils import split_cell_data
-
-
-def perturbation_score(
-    cell_data: pd.DataFrame,
-    metadata_cols: list[str],
-    perturbation_name_col: str,
-    control_key: str,
-    minimum_cell_count: int = 100,
-    n_jobs: int = -1,
-) -> None:
-    """Process all perturbations and assign perturbation scores to cells based on AUC threshold.
-
-    This function processes all non-control perturbations in parallel using joblib,
-    calculates perturbation scores using logistic regression, and assigns scores to cells.
-    The cell_data DataFrame is modified in-place to add 'perturbation_score' and 'perturbation_auc' columns.
-
-    Args:
-        cell_data (pd.DataFrame): DataFrame containing cell data that will be modified in-place.
-        metadata_cols (list[str]): List of metadata column names that will be updated to include 'perturbation_score'.
-        perturbation_name_col (str): Column name containing perturbation identifiers.
-        control_key (str): Prefix identifying control perturbations (e.g., 'nontargeting').
-        minimum_cell_count (int, optional): Minimum number of cells required to process a perturbation. Defaults to 100.
-        n_jobs (int, optional): Number of parallel jobs. -1 uses all available CPUs. Defaults to -1.
-    """
-    perturbation_col = cell_data[perturbation_name_col]
-    perturbed_genes = [
-        gene
-        for gene in perturbation_col.unique().tolist()
-        if not gene.startswith(control_key)
-    ]
-    nt_idx = perturbation_col.index[
-        perturbation_col.str.startswith(control_key)
-    ].to_numpy()
-
-    print(f"Processing {len(perturbed_genes)} genes with {n_jobs} parallel jobs...")
-
-    # Resolve n_jobs to actual core count for batch sizing
-    if n_jobs == -1:
-        n_jobs_actual = os.cpu_count() or 1
-    else:
-        n_jobs_actual = n_jobs
-
-    print(f"Using batch size of {n_jobs_actual} (based on n_jobs)")
-
-    # Process in batches to limit memory usage
-    all_results = []
-    n_batches = (len(perturbed_genes) + n_jobs_actual - 1) // n_jobs_actual
-    for batch_start in range(0, len(perturbed_genes), n_jobs_actual):
-        batch_genes = perturbed_genes[batch_start : batch_start + n_jobs_actual]
-        batch_num = batch_start // n_jobs_actual + 1
-        print(
-            f"Processing batch {batch_num}/{n_batches}: genes {batch_start}-{batch_start + len(batch_genes) - 1}"
-        )
-
-        # Pre-compute subsets for this batch only
-        batch_data = []
-        for gene in batch_genes:
-            gene_idx = perturbation_col.index[perturbation_col == gene].to_numpy()
-
-            # Sample control cells (same logic as before)
-            rng = np.random.default_rng(hash(gene) % (2**32))
-            nt_keep = rng.choice(
-                nt_idx, size=min(len(gene_idx), len(nt_idx)), replace=False
-            )
-            keep_idx = np.union1d(gene_idx, nt_keep)
-
-            # Extract subset
-            gene_subset_df = cell_data.iloc[keep_idx].copy()
-            original_idx = gene_subset_df.index.copy()
-            gene_subset_df = gene_subset_df.reset_index(drop=True)
-
-            batch_data.append((gene, gene_idx, gene_subset_df, original_idx))
-
-        # Process batch in parallel - workers receive only small subsets
-        batch_results = Parallel(n_jobs=n_jobs, verbose=10)(
-            delayed(_process_gene_subset)(
-                gene,
-                gene_idx,
-                gene_subset_df,
-                original_idx,
-                metadata_cols,
-                minimum_cell_count,
-            )
-            for gene, gene_idx, gene_subset_df, original_idx in batch_data
-        )
-
-        # Collect batch results and update cell_data immediately
-        for result in batch_results:
-            if result is not None:
-                gene, gene_idx, scores, auc = result
-                cell_data.loc[gene_idx, "perturbation_score"] = scores
-                cell_data.loc[gene_idx, "perturbation_auc"] = auc
-
-        all_results.extend(batch_results)
-        del batch_data, batch_results  # Free memory
-
-    print(
-        f"Completed processing all {len(perturbed_genes)} genes across {n_batches} batches"
-    )
+from sklearn.model_selection import StratifiedKFold, cross_val_predict
+from sklearn.pipeline import make_pipeline
 
 
 def calculate_perturbation_scores(
-    cell_data: pd.DataFrame,
-    gene: str,
-    feature_cols: list[str],
-    perturbation_col: str = "gene_symbol_0",
+    X: np.ndarray,
+    y: np.ndarray,
     n_differential_features: int = 200,
     minimum_cell_count: int = 100,
-) -> tuple[pd.Series, float]:
-    """Calculate per-cell perturbation scores via 5-fold out-of-fold logistic regression with top-k feature selection.
+) -> tuple[np.ndarray, float]:
+    """Out-of-fold perturbation scores and AUC for one perturbation against controls.
 
-    AUROC guide:
-      - < 0.6  → basically noise; don't filter (return NaN scores and keep all cells)
-      - 0.6-0.75 → weak/moderate separation; filter cautiously
-      - > 0.75 → decent separation; filtering makes sense
-      - > 0.85-0.9 → strong separation; filtering always safe and effective
+    Top-k ANOVA feature selection is fit inside each fold (upstream cheeseman-lab/brieflow
+    PR 316), so held-out cells never choose the features and the AUC is about 0.5 when there
+    is no phenotype, at any cell count.
+
+    AUROC guide: < 0.6 noise; 0.6-0.75 weak; > 0.75 decent; > 0.85 strong.
 
     Args:
-        cell_data (pd.DataFrame): DataFrame containing cell data with features and metadata.
-        gene (str): The target gene perturbation to score against.
-        feature_cols (list[str]): List of feature column names to use for scoring.
-        perturbation_col (str, optional): Column name containing perturbation labels. Defaults to "gene_symbol_0".
-        n_differential_features (int, optional): Number of top differential features to select. Defaults to 200.
-        minimum_cell_count (int, optional): Minimum number of cells required for scoring. Defaults to 200.
+        X (np.ndarray): Cells x features for the perturbation cells and their sampled controls.
+        y (np.ndarray): 1 for perturbation cells, 0 for controls.
+        n_differential_features (int, optional): Features kept by the ANOVA F-test. Defaults to 200.
+        minimum_cell_count (int, optional): Fewer cells than this gives NaN. Defaults to 100.
 
     Returns:
-        tuple[pd.Series, float]: A tuple containing the perturbation scores for each cell and the AUC score.
+        tuple[np.ndarray, float]: Out-of-fold probability of being perturbed per cell, and the AUC.
     """
-    # if we have too little data, just return NaN scores
-    if cell_data.shape[0] < minimum_cell_count:
-        return pd.Series(np.nan, index=cell_data.index), np.nan
-
-    y = (cell_data[perturbation_col] == gene).astype(int).to_numpy()
-    X_all = cell_data[feature_cols].to_numpy()
-
-    # select top-k differential features (ANOVA F-test)
-    k = min(n_differential_features, X_all.shape[1])
-    selector = SelectKBest(score_func=f_classif, k=k).fit(X_all, y)
-    X = selector.transform(X_all)
-
-    # make number of splits based on cell count
-    if cell_data.shape[0] < minimum_cell_count * 2:
-        n_splits = 5
-    else:
-        n_splits = 10
-
-    clf = LogisticRegression(max_iter=2000, class_weight="balanced", solver="liblinear")
+    if X.shape[0] < minimum_cell_count:
+        return np.full(X.shape[0], np.nan), np.nan
+    y = np.asarray(y).astype(int)
+    n_splits = 5 if X.shape[0] < minimum_cell_count * 2 else 10
+    clf = make_pipeline(
+        SelectKBest(score_func=f_classif, k=min(n_differential_features, X.shape[1])),
+        LogisticRegression(
+            max_iter=2000, class_weight="balanced", solver="liblinear", random_state=0
+        ),
+    )
     cv = StratifiedKFold(n_splits=n_splits, shuffle=True, random_state=0)
     scores = cross_val_predict(clf, X, y, cv=cv, method="predict_proba")[:, 1]
-
-    auc = roc_auc_score(y, scores)
-
-    return pd.Series(scores, index=cell_data.index), auc
+    return scores, roc_auc_score(y, scores)
 
 
-def _process_gene_subset(
-    gene: str,
-    gene_idx: np.ndarray,
-    gene_subset_df: pd.DataFrame,
-    original_idx: pd.Index,
-    metadata_cols: list[str],
-    minimum_cell_count: int,
-) -> tuple[str, np.ndarray, pd.Series, float] | None:
-    """Process a pre-sliced gene subset and return perturbation scores.
+def _scale_on_controls(X: np.ndarray, batches: np.ndarray, is_ctrl: np.ndarray) -> None:
+    """Z-score every cell, in place, on the control cells of its batch.
+
+    Uses all controls of the batch (hundreds per well), not the per-perturbation sample;
+    a batch without controls falls back to all controls.
+    """
+
+    def stats(idx):
+        ref = X[idx]
+        sd = ref.std(axis=0)
+        sd[sd == 0] = 1.0
+        return ref.mean(axis=0), sd
+
+    global_stats = stats(np.flatnonzero(is_ctrl))
+    for batch in pd.unique(batches):
+        rows = np.flatnonzero(batches == batch)
+        ctrl = rows[is_ctrl[rows]]
+        mu, sd = stats(ctrl) if ctrl.size else global_stats
+        X[rows] = (X[rows] - mu) / sd
+
+
+def score_perturbations(
+    X: np.ndarray,
+    names: np.ndarray,
+    batches: np.ndarray,
+    control_key: str,
+    minimum_cell_count: int = 100,
+    n_jobs: int = -1,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Score every non-control perturbation against sampled controls, all wells together.
+
+    ``X`` is z-scored in place per batch on that batch's controls. Each perturbation is then
+    compared with an equal-sized control sample (seeded by a stable hash of its name), and its
+    cells get their out-of-fold probability and the perturbation's AUC.
 
     Args:
-        gene: Gene symbol being processed.
-        gene_idx: Original indices of gene cells in the full dataset.
-        gene_subset_df: Pre-sliced DataFrame with gene + control cells (reset index).
-        original_idx: Original indices before reset (for mapping scores back).
-        metadata_cols: Metadata column names.
-        minimum_cell_count: Minimum cells required.
+        X (np.ndarray): Cells x raw features (float32); modified in place.
+        names (np.ndarray): Perturbation name per cell (e.g. gene symbol); controls start with ``control_key``.
+        batches (np.ndarray): Batch label per cell (plate and well).
+        control_key (str): Prefix identifying control cells.
+        minimum_cell_count (int, optional): Perturbation plus control cells below this give NaN. Defaults to 100.
+        n_jobs (int, optional): joblib workers; -1 uses all CPUs. Defaults to -1.
 
     Returns:
-        Tuple of (gene, gene_idx, perturbation_scores, auc) or None if skipped.
+        tuple[np.ndarray, np.ndarray]: Per-cell score and per-cell AUC of its perturbation;
+        NaN for controls and for perturbations under the minimum.
     """
-    if gene_subset_df.shape[0] < minimum_cell_count:
-        print(f"!! Skipping {gene} due to low cell count ({gene_subset_df.shape[0]})")
-        return None
+    names = pd.Series(names).astype(str).to_numpy()
+    batches = pd.Series(batches).astype(str).to_numpy()
+    is_ctrl = pd.Series(names).str.startswith(control_key).to_numpy()
+    _scale_on_controls(X, batches, is_ctrl)
 
-    # SCALE PERTURBATION GENE AND CONTROL FEATURES
-    feature_cols = gene_subset_df.columns.difference(metadata_cols, sort=False)
-    metadata, features = split_cell_data(gene_subset_df, metadata_cols)
-    metadata, features = prepare_alignment_data(
-        metadata,
-        features,
-        ["plate", "well"],
-        "gene_symbol_0",
-        "nontargeting",
-        "cell_barcode_0",
-    )
+    ctrl_idx = np.flatnonzero(is_ctrl)
+    groups = pd.Series(np.arange(len(names))).groupby(names).indices
+    genes = sorted(g for g in groups if not g.startswith(control_key))
+    scores = np.full(len(names), np.nan)
+    aucs = np.full(len(names), np.nan)
 
-    features = features.astype(np.float32)
-    features = centerscale_on_controls(
-        features,
-        metadata,
-        "gene_symbol_0",
-        "nontargeting",
-        "batch_values",
-    )
-    features = pd.DataFrame(features, columns=feature_cols)
-    gene_subset_df = pd.concat([metadata, features], axis=1)
+    def subset(gene):
+        idx = groups[gene]
+        rng = np.random.default_rng(zlib.crc32(gene.encode()))
+        ctrl = rng.choice(ctrl_idx, size=min(len(idx), len(ctrl_idx)), replace=False)
+        y = np.r_[np.ones(len(idx), int), np.zeros(len(ctrl), int)]
+        return idx, X[np.concatenate([idx, ctrl])], y
 
-    # CALCULATE PERTURBATION SCORES
-    perturbation_scores, auc = calculate_perturbation_scores(
-        gene_subset_df,
-        gene,
-        feature_cols,
-        perturbation_col="gene_symbol_0",
-    )
-
+    chunk = 4 * ((os.cpu_count() or 1) if n_jobs == -1 else n_jobs)
     print(
-        f"!! {gene} perturbation score details| Number of Cells: {gene_subset_df.shape[0] // 2} AUC: {auc:.3f}"
+        f"Scoring {len(genes)} perturbations against {len(ctrl_idx)} control cells, n_jobs={n_jobs}"
     )
-
-    perturbation_scores.index = original_idx
-    return (gene, gene_idx, perturbation_scores[gene_idx], auc)
+    for start in range(0, len(genes), chunk):
+        batch = [subset(g) for g in genes[start : start + chunk]]
+        results = Parallel(n_jobs=n_jobs)(
+            delayed(calculate_perturbation_scores)(
+                Xs, y, minimum_cell_count=minimum_cell_count
+            )
+            for _, Xs, y in batch
+        )
+        for (idx, _, _), (s, auc) in zip(batch, results):
+            scores[idx] = s[: len(idx)]
+            aucs[idx] = auc
+    n_scored = int(np.isfinite(aucs[~is_ctrl]).sum())
+    print(f"Scored {n_scored} of {int((~is_ctrl).sum())} perturbation cells")
+    return scores, aucs
