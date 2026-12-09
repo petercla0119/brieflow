@@ -1,12 +1,9 @@
-import math
 import gc
 import warnings
 
 import pyarrow as pa
 import pyarrow.parquet as pq
-import pyarrow.dataset as ds
 import pandas as pd
-from pandas.api.types import is_numeric_dtype
 from sklearn.decomposition import PCA
 import numpy as np
 
@@ -14,9 +11,14 @@ from lib.aggregate.cell_data_utils import load_metadata_cols, split_cell_data
 from lib.aggregate.align import (
     prepare_alignment_data,
     centerscale_by_batch,
+    embed_files,
     tvn_on_controls,
 )
-from lib.aggregate.perturbation_score import perturbation_score
+from lib.shared.parquet_io import (
+    columns_without_nulls,
+    read_feature_matrix,
+    sample_parquet_rows,
+)
 
 warnings.filterwarnings(
     "ignore", category=UserWarning, module="sklearn.feature_selection"
@@ -44,23 +46,15 @@ if len(non_empty_paths) == 0:
     pq.write_table(pa.table({}), snakemake.output[0])
     exit(0)
 
-# Load full dataset as logical PyArrow dataset (only non-empty files)
-cell_dataset = ds.dataset(non_empty_paths, format="parquet")
-total_rows = cell_dataset.count_rows()
+# One file (one well) is read at a time: Dataset.scanner().take() decodes every
+# row of every file regardless of how many indices it is given.
+keep_cols = columns_without_nulls(non_empty_paths)
 print(
-    f"Number of rows across {len(non_empty_paths)} non-empty parquet files: {total_rows}"
+    f"{len(non_empty_paths)} non-empty parquet files; {len(keep_cols)} columns without nulls"
 )
 
-# Choose random row indices
-n_sample = min(PCA_SUBSET, total_rows)
-random_indices = np.random.choice(total_rows, size=n_sample, replace=False)
-random_indices.sort()
-
-# load sample df
-sample_df = cell_dataset.scanner().take(random_indices)
-sample_df = sample_df.to_pandas(use_threads=True, memory_pool=None)
-
 # load sample df as pandas dataframe
+sample_df = sample_parquet_rows(non_empty_paths, PCA_SUBSET, seed=0, columns=keep_cols)
 use_classifier = snakemake.params.use_classifier
 metadata_cols = load_metadata_cols(snakemake.params.metadata_cols_fp, use_classifier)
 metadata, features = split_cell_data(sample_df, metadata_cols)
@@ -75,84 +69,74 @@ metadata, features = prepare_alignment_data(
 pca = PCA(n_components=snakemake.params.variance_or_ncomp).fit(
     centerscale_by_batch(features, metadata, "batch_values")
 )
+del sample_df
+gc.collect()
 
-## Step 2: Batched alignment
+## Step 2: Per-file PCA embedding
+# Raw features are the memory problem (thousands of columns); the PCA embeddings are
+# small enough to hold for every cell, so TVN below runs once over all cells — the
+# per-batch TVN refits PCA() on each batch's own controls, which gives every batch a
+# different width and rotation.
 
-# Determine subset indices
-num_align_batches = snakemake.params.num_align_batches
-all_indices = np.random.permutation(total_rows)
-chunk_size = math.ceil(total_rows / num_align_batches)
-subset_indices = [
-    all_indices[i * chunk_size : (i + 1) * chunk_size] for i in range(num_align_batches)
-]
+metadata_cols += ["perturbation_score", "perturbation_auc"]
+align_n_jobs = int(getattr(snakemake.params, "align_n_jobs", 1) or 1)
+print(f"Embedding {len(non_empty_paths)} files with align_n_jobs={align_n_jobs}")
+metadata, embeddings = embed_files(
+    non_empty_paths,
+    n_jobs=align_n_jobs,
+    columns=keep_cols,
+    metadata_cols=metadata_cols,
+    pca=pca,
+    batch_cols=snakemake.params.batch_cols,
+    pert_col=snakemake.params.perturbation_name_col,
+    control_key=snakemake.params.control_key,
+    pert_id_col=snakemake.params.perturbation_id_col,
+)
 
-# Process each batch
-writer = None
-for i, indices in enumerate(subset_indices):
-    print(f"Processing subset {i + 1}/{num_align_batches} with {len(indices)} cells")
+## Step 2b: perturbation scores on the raw features, all wells at once
+# Not per well: a perturbation's cells are spread over many wells, so per-well scoring leaves
+# almost every one under the minimum cell count.
+if not snakemake.params.skip_perturbation_score:
+    from lib.aggregate.perturbation_score import score_perturbations
 
-    subset_df = (
-        cell_dataset.scanner()
-        .take(pa.array(indices))
-        .to_pandas(use_threads=True, memory_pool=None)
-        .dropna(axis=1)
-    )
-
-    # CALCULATE PERTURBATION SCORE
-    subset_df["perturbation_score"] = np.nan
-    subset_df["perturbation_auc"] = np.nan
-    metadata_cols += ["perturbation_score", "perturbation_auc"]
-    if not snakemake.params.skip_perturbation_score:
-        perturbation_score(
-            subset_df,
-            metadata_cols,
-            snakemake.params.perturbation_name_col,
-            snakemake.params.control_key,
-            minimum_cell_count=snakemake.params.ps_minimum_cell_count,
+    feature_cols = [c for c in keep_cols if c not in metadata_cols]
+    X = read_feature_matrix(non_empty_paths, feature_cols)
+    if X.shape[0] != len(metadata):
+        raise ValueError(
+            f"feature matrix rows {X.shape[0]} != embedded cells {len(metadata)}"
         )
-
-    for col in subset_df.columns:
-        if is_numeric_dtype(subset_df[col]):
-            subset_df[col] = subset_df[col].astype("float32")
-
-    metadata, features = split_cell_data(subset_df, metadata_cols)
-    del subset_df
+    scores, aucs = score_perturbations(
+        X,
+        metadata[snakemake.params.perturbation_name_col].to_numpy(),
+        metadata["batch_values"].to_numpy(),
+        snakemake.params.control_key,
+        minimum_cell_count=snakemake.params.ps_minimum_cell_count,
+    )
+    metadata["perturbation_score"] = scores
+    metadata["perturbation_auc"] = aucs
+    del X
     gc.collect()
 
-    metadata, features = prepare_alignment_data(
-        metadata,
-        features,
-        snakemake.params.batch_cols,
-        snakemake.params.perturbation_name_col,
-        snakemake.params.control_key,
-        snakemake.params.perturbation_id_col,
-    )
+## Step 3: TVN over all cells, then write
 
-    features = centerscale_by_batch(features, metadata, "batch_values")
+gc.collect()
+print(f"Running TVN on {embeddings.shape[0]} cells x {embeddings.shape[1]} components")
 
-    features = pca.transform(features)
+embeddings = tvn_on_controls(
+    embeddings,
+    metadata,
+    snakemake.params.perturbation_name_col,
+    snakemake.params.control_key,
+    "batch_values",
+    control_col=snakemake.params.control_name_col,
+)
 
-    features = tvn_on_controls(
-        features,
-        metadata,
-        snakemake.params.perturbation_name_col,
-        snakemake.params.control_key,
-        "batch_values",
-        control_col=snakemake.params.control_name_col,
-    )
+feature_columns = [f"PC_{j}" for j in range(embeddings.shape[1])]
+embeddings = pd.DataFrame(embeddings, index=metadata.index, columns=feature_columns)
+aligned_cell_data = pd.concat([metadata, embeddings], axis=1)
+del embeddings, metadata
+gc.collect()
 
-    feature_columns = [f"PC_{j}" for j in range(features.shape[1])]
-    features = pd.DataFrame(features, index=metadata.index, columns=feature_columns)
-    aligned_cell_data = pd.concat([metadata, features], axis=1)
-    del features
-    gc.collect()
-
-    # Convert to Arrow table and write chunk
-    aligned_cell_data = pa.Table.from_pandas(aligned_cell_data, preserve_index=False)
-    if writer is None:
-        writer = pq.ParquetWriter(snakemake.output[0], aligned_cell_data.schema)
-    writer.write_table(aligned_cell_data)
-
-# Close writer
-if writer is not None:
-    writer.close()
+pq.write_table(
+    pa.Table.from_pandas(aligned_cell_data, preserve_index=False), snakemake.output[0]
+)

@@ -73,7 +73,6 @@ rule generate_feature_table:
         perturbation_id_col=config.get("aggregate", {}).get("perturbation_id_col"),
         control_key=config.get("aggregate", {}).get("control_key"),
         batch_cols=config.get("aggregate", {}).get("batch_cols", ["plate", "well"]),
-        num_align_batches=config.get("aggregate", {}).get("num_align_batches", 1),
         feature_normalization=config.get("aggregate", {}).get("feature_normalization", "standard"),
         pseudogene_patterns=config.get("aggregate", {}).get("pseudogene_patterns", None),
     script:
@@ -102,10 +101,11 @@ rule align:
         batch_cols=config.get("aggregate", {}).get("batch_cols", ["plate", "well"]),
         variance_or_ncomp=config.get("aggregate", {}).get("variance_or_ncomp", 0.99),
         control_key=config.get("aggregate", {}).get("control_key"),
-        num_align_batches=config.get("aggregate", {}).get("num_align_batches", 1),
         skip_perturbation_score=config.get("aggregate", {}).get("skip_perturbation_score", True),
         ps_minimum_cell_count=config.get("aggregate", {}).get("ps_minimum_cell_count", 100),
         control_name_col=config.get("aggregate", {}).get("control_name_col"),
+        align_n_jobs=config.get("aggregate", {}).get("align_n_jobs", 1),
+    threads: int(config.get("aggregate", {}).get("align_n_jobs", 1))
     script:
         "../scripts/aggregate/align.py"
 
@@ -189,7 +189,7 @@ if IMG_FMT == "zarr":
             touch(MONTAGE_OUTPUTS["montage_crop_flag"]),
         params:
             img_fmt="zarr",
-            channels=config["phenotype"]["channel_names"],
+            channels=config.get("phenotype", {}).get("channel_names"),
             examples_zarr_root=lambda wildcards: str(
                 MONTAGE_OUTPUTS["examples_zarr"]
             ).format(cell_class=wildcards.cell_class),
@@ -223,7 +223,7 @@ else:
                 cell_class="{cell_class}",
                 gene="{gene}",
                 sgrna="{sgrna}",
-                channel=config["phenotype"]["channel_names"],
+                channel=config.get("phenotype", {}).get("channel_names"),
             )
             + [
                 str(MONTAGE_OUTPUTS["montage_overlay"]).format(
@@ -232,7 +232,7 @@ else:
             ],
         params:
             img_fmt="tiff",
-            channels=config["phenotype"]["channel_names"],
+            channels=config.get("phenotype", {}).get("channel_names"),
             montage_cell_size=config["aggregate"].get("montage_cell_size", 40),
             montage_shape=config["aggregate"].get("montage_shape", [3, 10]),
         script:
@@ -244,7 +244,7 @@ else:
                 checkpoints.prepare_montage_data,
                 MONTAGE_OUTPUTS["montage"],
                 MONTAGE_OUTPUTS["montage_overlay"],
-                config["phenotype"]["channel_names"],
+                config.get("phenotype", {}).get("channel_names"),
                 wildcards.cell_class,
             ),
         priority: 50
