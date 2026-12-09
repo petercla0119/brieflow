@@ -35,17 +35,18 @@ def _skip_or_fail(reason):
 
 
 def _output_dir():
-    canonical = _ANALYSIS / "brieflow_output"
-    if canonical.is_dir():
-        return canonical
-    found = sorted(
-        p for p in _ANALYSIS.glob("brieflow_output*") if (p / "aggregate").is_dir()
-    )
-    if not found:
+    """The small-test output root that holds montage crops (zarr leg: brieflow_output_zarr)."""
+    roots = sorted(_ANALYSIS.glob("brieflow_output*"), key=lambda p: p.name)
+    with_crops = [
+        p for p in roots if any((p / "aggregate" / "montages").glob("*__examples.zarr"))
+    ]
+    if with_crops:
+        return with_crops[0]
+    if not any((p / "aggregate").is_dir() for p in roots):
         pytest.skip(
             "no small-test brieflow output; run small_test_analysis/run_brieflow.sh --zarr first"
         )
-    return found[-1]
+    return next(p for p in roots if (p / "aggregate").is_dir())
 
 
 def _montage_classes(out):
@@ -102,6 +103,7 @@ def test_montage_crops_match_the_aligned_images(run):
     num_cells, half = agg.get("montage_num_cells", 30), agg.get("montage_cell_size", 40)
     channels = cfg.get("phenotype", {}).get("channel_names")
     checked = edge = 0
+    images = {}
     for cc in classes:
         m = out / "aggregate" / "montages"
         for tsv in sorted((m / f"{cc}__montage_data").glob("*.tsv")):
@@ -129,7 +131,10 @@ def test_montage_crops_match_the_aligned_images(run):
                     ]
                     if names:
                         assert names == list(channels), crop_path
-                image = read_image(_resolve(row.image_path, out))
+                src = _resolve(row.image_path, out)
+                if src not in images:  # many crops share a tile
+                    images[src] = read_image(src)
+                image = images[src]
                 i0, j0, i1, j1 = row.bounds
                 edge += i0 < 0 or j0 < 0 or i1 > image.shape[-2] or j1 > image.shape[-1]
                 np.testing.assert_array_equal(
