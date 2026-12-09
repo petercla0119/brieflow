@@ -118,34 +118,51 @@ def read_image(path: PathLike) -> np.ndarray:
         return tiff_imread(str(p))
 
     if p.suffix.lower() == ".zarr" or p.is_dir():
-        root = zarr.open_group(str(p), mode="r")
-        ds_path: Optional[str] = None
-        ms = root.attrs.get("multiscales")
-        if isinstance(ms, list) and ms:
-            datasets = ms[0].get("datasets", [])
-            if datasets and isinstance(datasets, list):
-                ds_path = datasets[0].get("path")
-        if ds_path is None and "0" in root:
-            ds_path = "0"
-        if ds_path is None:
-            raise ValueError("Could not find image data in OME-Zarr")
-        arr = root[ds_path][:]
-        # Squeeze singleton dimensions added for 5D TCZYX OME-Zarr storage.
-        # 5D TCZYX: squeeze T (always singleton), squeeze Z if singleton.
-        if arr.ndim == 5:
-            arr = arr[0]  # squeeze T → CZYX
-            if arr.shape[1] == 1:  # Z is singleton
-                arr = arr[:, 0, :, :]  # → CYX
-        elif arr.ndim == 4:
-            # Legacy CZYX: squeeze Z if singleton
-            if arr.shape[1] == 1:
-                arr = arr[:, 0, :, :]
-        # Squeeze singleton channel dim (from 2D input expanded to CYX)
-        if arr.ndim > 2 and arr.shape[0] == 1:
-            arr = arr[0]
-        return arr
+        return squeeze_ome_dims(open_zarr_image(p)[:])
 
     raise ValueError(f"Unsupported image path: {p}")
+
+
+def open_zarr_image(path: PathLike) -> zarr.Array:
+    """Open the highest-resolution (level 0) array of an OME-Zarr image lazily.
+
+    Slicing the returned array decodes only the chunks the slice touches.
+    """
+    p = Path(path)
+    if not p.exists():
+        raise FileNotFoundError(p)
+    if p.name == "zarr.json":
+        p = p.parent
+    root = zarr.open_group(str(p), mode="r")
+    ds_path: Optional[str] = None
+    ms = root.attrs.get("multiscales")
+    if isinstance(ms, list) and ms:
+        datasets = ms[0].get("datasets", [])
+        if datasets and isinstance(datasets, list):
+            ds_path = datasets[0].get("path")
+    if ds_path is None and "0" in root:
+        ds_path = "0"
+    if ds_path is None:
+        raise ValueError("Could not find image data in OME-Zarr")
+    return root[ds_path]
+
+
+def squeeze_ome_dims(arr: np.ndarray) -> np.ndarray:
+    """Drop the singleton T / Z / C dimensions OME-Zarr storage adds (TCZYX -> CYX or YX)."""
+    # Squeeze singleton dimensions added for 5D TCZYX OME-Zarr storage.
+    # 5D TCZYX: squeeze T (always singleton), squeeze Z if singleton.
+    if arr.ndim == 5:
+        arr = arr[0]  # squeeze T → CZYX
+        if arr.shape[1] == 1:  # Z is singleton
+            arr = arr[:, 0, :, :]  # → CYX
+    elif arr.ndim == 4:
+        # Legacy CZYX: squeeze Z if singleton
+        if arr.shape[1] == 1:
+            arr = arr[:, 0, :, :]
+    # Squeeze singleton channel dim (from 2D input expanded to CYX)
+    if arr.ndim > 2 and arr.shape[0] == 1:
+        arr = arr[0]
+    return arr
 
 
 def save_image(
