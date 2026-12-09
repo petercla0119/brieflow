@@ -1,6 +1,7 @@
 """add_filenames builds HCS-nested zarr paths for both well conventions (port of upstream #249)."""
 
 import sys
+from types import SimpleNamespace
 from pathlib import Path
 
 import numpy as np
@@ -16,6 +17,7 @@ for p in (_REPO_ROOT, _REPO_ROOT / "workflow"):
 from lib.aggregate.montage_utils import add_filenames, grid_view  # noqa: E402
 from lib.external.cp_emulator import subimage  # noqa: E402
 from lib.shared.image_io import read_image  # noqa: E402
+from lib.shared.rule_utils import get_montage_inputs  # noqa: E402
 
 
 def _cells(wells):
@@ -64,3 +66,25 @@ def test_grid_view_reads_only_the_chunks_a_crop_touches(tmp_path):
             f.write_bytes(b"not a chunk")
     out = grid_view(filenames=[str(tile)], bounds=[(2, 2, 10, 10)], padding=0)
     assert out.shape == (1, 2, 8, 8)
+
+
+class _Checkpoint:
+    def __init__(self, out_dir):
+        self._out = SimpleNamespace(output=[str(out_dir)])
+
+    def get(self, **wildcards):
+        return self._out
+
+
+def test_montage_inputs_parse_gene_names_containing_g_dash_and_underscores(tmp_path):
+    genes = ["['IFNG-AS1', 'IFNG-AS1']", "INTERGENIC_CONTROL_chr10_1", "TARDBP"]
+    for g in genes:
+        (tmp_path / f"G-{g}_SG-ACGTACGTACGT__montage_data.tsv").touch()
+    out = get_montage_inputs(
+        _Checkpoint(tmp_path),
+        "m/{cell_class}/{gene}/{sgrna}/.crop_done",
+        None,
+        ["_"],
+        "all",
+    )
+    assert sorted(out) == sorted(f"m/all/{g}/ACGTACGTACGT/.crop_done" for g in genes)
