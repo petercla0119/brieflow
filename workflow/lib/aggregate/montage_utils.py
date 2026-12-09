@@ -16,11 +16,12 @@ Functions:
 """
 
 from itertools import product
+from pathlib import Path
 
 import numpy as np
 
 from lib.shared.file_utils import get_filename, get_hcs_nested_path, split_well
-from lib.shared.image_io import read_image
+from lib.shared.image_io import open_zarr_image, read_image, squeeze_ome_dims
 from lib.external.cp_emulator import subimage
 
 
@@ -278,6 +279,17 @@ def add_rect_bounds(cell_data, width=10, ij="ij", bounds_col="bounds"):
     return cell_data.assign(**{bounds_col: arr})
 
 
+def read_crop(filename, bounds, padding=0):
+    """Read one bounding box (zero-filled past the image edge) from a TIFF or OME-Zarr image.
+
+    For OME-Zarr only the chunks the box touches are decoded, instead of the whole tile;
+    the result equals ``subimage(read_image(filename), bounds, pad=padding)``.
+    """
+    if Path(filename).suffix.lower() in {".tif", ".tiff"}:
+        return subimage(read_image(filename), bounds, pad=padding)
+    return squeeze_ome_dims(subimage(open_zarr_image(filename), bounds, pad=padding))
+
+
 def grid_view(filenames, bounds, padding=40):
     """Generates a grid view of sub-images from a list of TIFF images based on given bounding boxes.
 
@@ -293,10 +305,7 @@ def grid_view(filenames, bounds, padding=40):
     image_cells = []
 
     for filename, bound_set in zip(filenames, bounds):
-        image = read_image(filename)
-        # Extract sub-image with padding
-        image_cell = subimage(image, bound_set, pad=padding)
-        image_cells.append(image_cell)
+        image_cells.append(read_crop(filename, bound_set, padding))
 
     return np.stack(image_cells)
 
